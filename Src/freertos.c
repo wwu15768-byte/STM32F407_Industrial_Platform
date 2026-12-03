@@ -19,10 +19,6 @@
 
 /* Includes ------------------------------------------------------------------*/
 #include "FreeRTOS.h"
-#include "cmsis_os2.h"
-#include "portmacro.h"
-#include "projdefs.h"
-#include "stm32f407xx.h"
 #include "task.h"
 #include "main.h"
 #include "cmsis_os.h"
@@ -52,6 +48,15 @@ typedef enum
   M6_RX_RETRY_WAIT,
   M6_RX_FAILED
 } M6_RxState_t;
+
+typedef enum
+{
+  M7_RX_RUNNING = 0U,
+  M7_RX_FAULT_PENDING,
+  M7_RX_RECOVERING,
+  M7_RX_RETRY_WAIT,
+  M7_RX_FAILED
+} M7_RxState_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -66,6 +71,13 @@ typedef enum
 #define M6_RX_MAX_RETRIES       3U
 #define M6_RX_RETRY_DELAY_MS    100U
 #define SYS_SUMMARY_PERIOD_SEC  5U
+
+#define M7_RX_DMA_SIZE          256U
+#define M7_RING_BUFF_SIZE       1024U
+
+#define M7_RX_HEX_DUMP          0U
+#define M7_ECHO_FRAME_SIZE      8U
+#define M7_TX_TIMEOUT_MS        20U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -121,6 +133,41 @@ static volatile uint32_t m6_rx_recover_start_ok = 0U;
 static volatile uint32_t m6_recover_attempt_fail = 0U;
 static volatile uint32_t m6_rx_recover_exhausted = 0U;
 static volatile uint32_t m6_rx_gap_count = 0U;
+
+static uint8_t m7_dma_rx_buf[M7_RX_DMA_SIZE];
+static uint8_t m7_rx_ring_storage[M7_RING_BUFF_SIZE];
+static ByteRingBuffer_t m7_rx_rb;
+
+static volatile uint32_t m7_dma_old_pos = 0U;
+static volatile uint32_t m7_start_fail = 0U;
+
+static volatile uint32_t m7_observed_byte = 0U;
+static volatile uint32_t m7_written_byte = 0U;
+static volatile uint32_t m7_drop_byte = 0U;
+static volatile uint32_t m7_consumed_byte = 0U;
+
+static volatile uint32_t m7_last_observed_byte = 0U;
+static volatile uint32_t m7_last_written_byte = 0U;
+static volatile uint32_t m7_last_drop_byte = 0U;
+static volatile uint32_t m7_last_consumed_byte = 0U;
+static volatile uint32_t m7_last_pending_byte = 0U;
+static volatile uint32_t m7_stats_error_count = 0U;
+
+static volatile uint32_t m7_uart_error_count = 0U;
+static volatile uint32_t m7_uart_pe_count = 0U;
+static volatile uint32_t m7_uart_ne_count = 0U;
+static volatile uint32_t m7_uart_fe_count = 0U;
+static volatile uint32_t m7_uart_ore_count = 0U;
+static volatile uint32_t m7_uart_dma_error_count = 0U;
+static volatile uint32_t m7_uart_last_error = 0U;
+
+static _Atomic uint32_t m7_rx_state = M7_RX_RUNNING;
+
+static uint8_t m7_echo_frame[M7_ECHO_FRAME_SIZE];
+static uint32_t m7_echo_filled = 0U;
+
+static uint32_t m7_tx_ok = 0U;
+static uint32_t m7_tx_fail = 0U;
 /* USER CODE END Variables */
 /* Definitions for HeartBeatTask */
 osThreadId_t HeartBeatTaskHandle;
@@ -146,11 +193,18 @@ const osThreadAttr_t AcquisitionTask_attributes = {
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
-static HAL_StatusTypeDef M6_UART_RxStart(void)
+static HAL_StatusTypeDef M6_UART2_RxStart(void)
 {
   return HAL_UARTEx_ReceiveToIdle_DMA(&huart2,
                                       m6_dma_rx_buf,
                                       M6_RX_DMA_SIZE);
+}
+
+static HAL_StatusTypeDef M7_UART3_RxStart(void)
+{
+  return HAL_UARTEx_ReceiveToIdle_DMA(&huart3,
+                                      m7_dma_rx_buf,
+                                      M7_RX_DMA_SIZE);
 }
 
 static void M6_GetRxStats(void)
@@ -169,6 +223,25 @@ static void M6_GetRxStats(void)
       (m6_last_written_byte != (m6_last_consumed_byte + m6_last_pending_byte)))
   {
     m6_stats_error_count++;
+  }
+}
+
+static void M7_GetRxStats(void)
+{
+  taskENTER_CRITICAL();
+
+  m7_last_consumed_byte = m7_consumed_byte;
+  m7_last_drop_byte = m7_drop_byte;
+  m7_last_observed_byte = m7_observed_byte;
+  m7_last_written_byte = m7_written_byte;
+  m7_last_pending_byte = ByteRingBuffer_Pending(&m7_rx_rb);
+
+  taskEXIT_CRITICAL();
+
+  if ((m7_last_observed_byte != (m7_last_drop_byte + m7_last_written_byte)) ||
+      (m7_last_written_byte != (m7_last_consumed_byte + m7_last_pending_byte)))
+  {
+    m7_stats_error_count++;
   }
 }
 
@@ -203,7 +276,38 @@ static void M6_UART_RecordError(uint32_t error)
   }
 }
 
-static HAL_StatusTypeDef M6_UART_RecoverRx(void)
+static void M7_UART_RecordError(uint32_t error)
+{
+  m7_uart_last_error = error;
+  m7_uart_error_count++;
+
+  if ((error & HAL_UART_ERROR_PE) != 0U)
+  {
+    m7_uart_pe_count++;
+  }
+
+  if ((error & HAL_UART_ERROR_NE) != 0U)
+  {
+    m7_uart_ne_count++;
+  }
+
+  if ((error & HAL_UART_ERROR_FE) != 0U)
+  {
+    m7_uart_fe_count++;
+  }
+
+  if ((error & HAL_UART_ERROR_ORE) != 0U)
+  {
+    m7_uart_ore_count++;
+  }
+
+  if ((error & HAL_UART_ERROR_DMA) != 0U)
+  {
+    m7_uart_dma_error_count++;
+  }
+}
+
+static HAL_StatusTypeDef M6_UART2_RecoverRx(void)
 {
   DMA_HandleTypeDef *hdma = huart2.hdmarx;
   HAL_StatusTypeDef status;
@@ -249,7 +353,108 @@ static HAL_StatusTypeDef M6_UART_RecoverRx(void)
   /* Preserve unread bytes in software ring buffer; reset DMA cursor only. */
   m6_dma_old_pos = 0U;
 
-  return M6_UART_RxStart();
+  return M6_UART2_RxStart();
+}
+
+#if M7_RX_HEX_DUMP
+static void M7_LogRxHex(const uint8_t *data, uint32_t count,
+                        uint32_t stream_offset)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    enum { BYTES_PER_LINE = 16 };
+    char line[BYTES_PER_LINE * 3];
+
+    uint32_t offset = 0U;
+    while (offset < count)
+    {
+        uint32_t line_count = count - offset;
+        if (line_count > BYTES_PER_LINE)
+        {
+            line_count = BYTES_PER_LINE;
+        }
+
+        for (uint32_t i = 0U; i < line_count; ++i)
+        {
+            const uint8_t byte = data[offset + i];
+            line[3U * i] = hex[byte >> 4U];
+            line[3U * i + 1U] = hex[byte & 0x0FU];
+            line[3U * i + 2U] = (i + 1U < line_count) ? ' ' : '\0';
+        }
+
+        LOG_INFO("R7HEX", "off=%lu %s",
+                 (unsigned long)(stream_offset + offset), line);
+        offset += line_count;
+    }
+}
+#endif
+
+static HAL_StatusTypeDef M7_RS485_Send(const uint8_t *data,
+                                       uint16_t length)
+{
+    if ((data == NULL) || (length == 0U))
+    {
+        return HAL_ERROR;
+    }
+
+    HAL_GPIO_WritePin(RS485_EN_GPIO_Port,
+                      RS485_EN_Pin,
+                      GPIO_PIN_SET);
+
+    /* 首轮联调预留使能建立时间，单位为 ms。 */
+    HAL_Delay(1U);
+
+    /*
+     * 当前工程的 HAL_UART_Transmit() 在成功返回前
+     * 已等待 USART TC，即最后一个停止位发送完成。
+     */
+    HAL_StatusTypeDef status = HAL_UART_Transmit(&huart3,
+                                                data,
+                                                length,
+                                                M7_TX_TIMEOUT_MS);
+
+    /* 成功或失败都释放总线，恢复接收。 */
+    HAL_GPIO_WritePin(RS485_EN_GPIO_Port,
+                      RS485_EN_Pin,
+                      GPIO_PIN_RESET);
+
+    return status;
+}
+
+/* 固定 8 B 测试帧，允许分多次从字节环读出。 */
+static void M7_EchoConsume(const uint8_t *data, uint32_t count)
+{
+    for (uint32_t i = 0U; i < count; ++i)
+    {
+        m7_echo_frame[m7_echo_filled++] = data[i];
+
+        if (m7_echo_filled == M7_ECHO_FRAME_SIZE)
+        {
+            HAL_StatusTypeDef status =
+                M7_RS485_Send(m7_echo_frame, M7_ECHO_FRAME_SIZE);
+
+            m7_echo_filled = 0U;
+
+            /* 此处已经恢复接收，再通过 USART2 打印日志。 */
+            if (status == HAL_OK)
+            {
+                m7_tx_ok++;
+
+                LOG_INFO("R7TX", "OK=%lu Fail=%lu Len=%u",
+                         (unsigned long)m7_tx_ok,
+                         (unsigned long)m7_tx_fail,
+                         (unsigned int)M7_ECHO_FRAME_SIZE);
+            }
+            else
+            {
+                m7_tx_fail++;
+
+                LOG_ERROR("R7TX", "HAL=%u OK=%lu Fail=%lu",
+                          (unsigned int)status,
+                          (unsigned long)m7_tx_ok,
+                          (unsigned long)m7_tx_fail);
+            }
+        }
+    }
 }
 /* USER CODE END FunctionPrototypes */
 
@@ -271,12 +476,26 @@ void MX_FREERTOS_Init(void) {
     Error_Handler();
   }
 
-  if (M6_UART_RxStart() != HAL_OK)
+  if (ByteRingBuffer_Init(&m7_rx_rb, m7_rx_ring_storage, M7_RING_BUFF_SIZE) != BYTE_RB_OK)
+  {
+    Error_Handler();
+  }
+
+  if (M6_UART2_RxStart() != HAL_OK)
   {
     m6_start_fail++;
 
     atomic_store_explicit(&m6_rx_state,
                           M6_RX_FAULT_PENDING,
+                          memory_order_release);
+  }
+
+  if (M7_UART3_RxStart() != HAL_OK)
+  {
+    m7_start_fail++;
+
+    atomic_store_explicit(&m7_rx_state,
+                          M7_RX_FAULT_PENDING,
                           memory_order_release);
   }
   /* USER CODE END Init */
@@ -366,6 +585,8 @@ void StartUARTTask(void *argument)
   uint32_t last_logged_err_count = 0U;
   uint32_t last_logged_stats_err = 0U;
 
+  static uint8_t m7_rx_chunk[64];
+
   const uint32_t m6_retry_delay_ticks = pdMS_TO_TICKS(M6_RX_RETRY_DELAY_MS);
   const uint32_t summary_period_ticks = SYS_SUMMARY_PERIOD_SEC * osKernelGetTickFreq();
 
@@ -405,7 +626,7 @@ void StartUARTTask(void *argument)
     /* Execute RX DMA recovery exclusively in task context. */
     if (atomic_load_explicit(&m6_rx_state, memory_order_acquire) == M6_RX_RECOVERING)
     {
-      HAL_StatusTypeDef result = M6_UART_RecoverRx();
+      HAL_StatusTypeDef result = M6_UART2_RecoverRx();
       uint32_t expected = M6_RX_RECOVERING;
 
       m6_rx_recover_attempts++;
@@ -444,7 +665,7 @@ void StartUARTTask(void *argument)
     }
 
     /* Drain software byte ring buffer (up to 4 x 64 B per loop). */
-    uint32_t round_rx_bytes = 0U;
+    uint32_t m6_round_rx_bytes = 0U;
     for (uint32_t block = 0U; block < 4U; block++)
     {
       const uint32_t count = ByteRingBuffer_Read(&m6_rx_rb,
@@ -455,13 +676,40 @@ void StartUARTTask(void *argument)
         break;
       }
 
-      round_rx_bytes += count;
+      m6_round_rx_bytes += count;
       m6_consumed_byte += count;
     }
 
-    if (round_rx_bytes > 0U)
+    if (m6_round_rx_bytes > 0U)
     {
-      LOG_INFO("RX", "recv=%lu B", (unsigned long)round_rx_bytes);
+      LOG_INFO("R6X", "m6_recv=%lu B", (unsigned long)m6_round_rx_bytes);
+    }
+
+    uint32_t m7_round_rx_bytes = 0U;
+    for (uint32_t block = 0U; block < 4U; block++)
+    {
+      const uint32_t count = ByteRingBuffer_Read(&m7_rx_rb,
+                                                 m7_rx_chunk,
+                                                 sizeof(m7_rx_chunk));
+      if (count == 0U)
+      {
+        break;
+      }
+
+#if M7_RX_HEX_DUMP
+      M7_LogRxHex(m7_rx_chunk, count, m7_consumed_byte);
+#endif
+
+      m7_round_rx_bytes += count;
+      m7_consumed_byte += count;
+
+      /* reply when receiving 8B data */
+      M7_EchoConsume(m7_rx_chunk, count);
+    }
+
+    if (m7_round_rx_bytes > 0U)
+    {
+      LOG_INFO("R7X", "m7_recv=%lu B", (unsigned long)m7_round_rx_bytes);
     }
 
     /* Periodic 5-second compact summary covering SYS, M5 ADC, and M6 RX. */
@@ -475,6 +723,7 @@ void StartUARTTask(void *argument)
 
       last_summary_tick = now;
       M6_GetRxStats();
+      M7_GetRxStats();
 
       LOG_INFO("SYS",
                "StackFree Heart=%lu UART=%lu Acq=%lu B",
@@ -493,13 +742,21 @@ void StartUARTTask(void *argument)
                (unsigned long)adc_late_count,
                (unsigned long)adc_error_count);
 
-      LOG_INFO("RX",
+      LOG_INFO("R6X",
                "Obs=%lu Con=%lu Drop=%lu State=%lu Err=%lu",
                (unsigned long)m6_last_observed_byte,
                (unsigned long)m6_last_consumed_byte,
                (unsigned long)m6_last_drop_byte,
                (unsigned long)atomic_load_explicit(&m6_rx_state, memory_order_acquire),
                (unsigned long)m6_uart_error_count);
+
+      LOG_INFO("R7X",
+               "Obs=%lu Con=%lu Drop=%lu State=%lu Err=%lu",
+               (unsigned long)m7_last_observed_byte,
+               (unsigned long)m7_last_consumed_byte,
+               (unsigned long)m7_last_drop_byte,
+               (unsigned long)atomic_load_explicit(&m7_rx_state, memory_order_acquire),
+               (unsigned long)m7_uart_error_count);
 
 #if defined(M4_ENABLE_SPSC_TEST)
       LOG_INFO("SYS",
@@ -671,46 +928,85 @@ void HAL_ADC_ErrorCallback(ADC_HandleTypeDef *hadc)
 
 void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 {
-  if (huart->Instance != USART2)
+  if (huart->Instance == USART2)
   {
-    return;
+    if ((Size > 0U) && (Size <= M6_RX_DMA_SIZE))
+    {
+      uint32_t remaining = __HAL_DMA_GET_COUNTER(huart->hdmarx);
+      uint32_t pos = (M6_RX_DMA_SIZE - remaining) % M6_RX_DMA_SIZE;
+
+      if (pos > m6_dma_old_pos)
+      {
+        uint32_t len = pos - m6_dma_old_pos;
+        uint32_t written = ByteRingBuffer_Write(&m6_rx_rb,
+                                                &m6_dma_rx_buf[m6_dma_old_pos],
+                                                len);
+        m6_drop_byte += (len - written);
+        m6_written_byte += written;
+        m6_observed_byte += len;
+        m6_dma_old_pos = pos;
+      }
+      else if (pos < m6_dma_old_pos)
+      {
+        uint32_t tail_len = M6_RX_DMA_SIZE - m6_dma_old_pos;
+        uint32_t written = ByteRingBuffer_Write(&m6_rx_rb,
+                                                &m6_dma_rx_buf[m6_dma_old_pos],
+                                                tail_len);
+        m6_drop_byte += (tail_len - written);
+        m6_written_byte += written;
+        m6_observed_byte += tail_len;
+
+        if (pos > 0U)
+        {
+          written = ByteRingBuffer_Write(&m6_rx_rb, m6_dma_rx_buf, pos);
+          m6_drop_byte += (pos - written);
+          m6_written_byte += written;
+          m6_observed_byte += pos;
+        }
+
+        m6_dma_old_pos = pos;
+      }
+    }
   }
 
-  if ((Size > 0U) && (Size <= M6_RX_DMA_SIZE))
+  if (huart->Instance == USART3)
   {
-    uint32_t remaining = __HAL_DMA_GET_COUNTER(huart->hdmarx);
-    uint32_t pos = (M6_RX_DMA_SIZE - remaining) % M6_RX_DMA_SIZE;
-
-    if (pos > m6_dma_old_pos)
+    if ((Size > 0U) && (Size <= M7_RX_DMA_SIZE))
     {
-      uint32_t len = pos - m6_dma_old_pos;
-      uint32_t written = ByteRingBuffer_Write(&m6_rx_rb,
-                                              &m6_dma_rx_buf[m6_dma_old_pos],
-                                              len);
-      m6_drop_byte += (len - written);
-      m6_written_byte += written;
-      m6_observed_byte += len;
-      m6_dma_old_pos = pos;
-    }
-    else if (pos < m6_dma_old_pos)
-    {
-      uint32_t tail_len = M6_RX_DMA_SIZE - m6_dma_old_pos;
-      uint32_t written = ByteRingBuffer_Write(&m6_rx_rb,
-                                              &m6_dma_rx_buf[m6_dma_old_pos],
-                                              tail_len);
-      m6_drop_byte += (tail_len - written);
-      m6_written_byte += written;
-      m6_observed_byte += tail_len;
+      uint32_t remaining = __HAL_DMA_GET_COUNTER(huart->hdmarx);
+      uint32_t pos = (M7_RX_DMA_SIZE - remaining) % M7_RX_DMA_SIZE;
 
-      if (pos > 0U)
+      if (pos > m7_dma_old_pos)
       {
-        written = ByteRingBuffer_Write(&m6_rx_rb, m6_dma_rx_buf, pos);
-        m6_drop_byte += (pos - written);
-        m6_written_byte += written;
-        m6_observed_byte += pos;
+        uint32_t len = pos - m7_dma_old_pos;
+        uint32_t written = ByteRingBuffer_Write(&m7_rx_rb,
+                                                &m7_dma_rx_buf[m7_dma_old_pos],
+                                                len);
+        m7_drop_byte += (len - written);
+        m7_written_byte += written;
+        m7_observed_byte += len;
+        m7_dma_old_pos = pos;
       }
+      else if (pos < m7_dma_old_pos)
+      {
+        uint32_t tail_len = M7_RX_DMA_SIZE - m7_dma_old_pos;
+        uint32_t written = ByteRingBuffer_Write(&m7_rx_rb,
+                                                &m7_dma_rx_buf[m7_dma_old_pos],
+                                                tail_len);
+        m7_drop_byte += (tail_len - written);
+        m7_written_byte += written;
+        m7_observed_byte += tail_len;
 
-      m6_dma_old_pos = pos;
+        if (pos > 0U)
+        {
+          written = ByteRingBuffer_Write(&m7_rx_rb, m7_dma_rx_buf, pos);
+          m7_drop_byte += (pos - written);
+          m7_written_byte += written;
+          m7_observed_byte += pos;
+        }
+
+        m7_dma_old_pos = pos;
+      }
     }
   }
 }
@@ -718,28 +1014,48 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
-    if (huart->Instance != USART2)
+    if (huart->Instance == USART2)
     {
-        return;
+      uint32_t usrt2_error = HAL_UART_GetError(huart);
+
+      if (usrt2_error == HAL_UART_ERROR_NONE)
+      {
+          return;
+      }
+
+      M6_UART_RecordError(usrt2_error);
+
+      /* don't commence blocking recovery in interrupt callback */
+      if(atomic_load_explicit(&m6_rx_state,
+                              memory_order_acquire) != M6_RX_FAILED)
+      {
+        atomic_store_explicit(&m6_rx_state,
+                              M6_RX_FAULT_PENDING,
+                              memory_order_release);
+      }
     }
 
-    uint32_t error = HAL_UART_GetError(huart);
-
-    if (error == HAL_UART_ERROR_NONE)
+    if (huart->Instance == USART3)
     {
-        return;
+      uint32_t usrt3_error = HAL_UART_GetError(huart);
+
+      if (usrt3_error == HAL_UART_ERROR_NONE)
+      {
+          return;
+      }
+
+      M7_UART_RecordError(usrt3_error);
+
+      /* don't commence blocking recovery in interrupt callback */
+      if(atomic_load_explicit(&m7_rx_state,
+                              memory_order_acquire) != M7_RX_FAILED)
+      {
+        atomic_store_explicit(&m7_rx_state,
+                              M7_RX_FAULT_PENDING,
+                              memory_order_release);
+      }
     }
 
-    M6_UART_RecordError(error);
-
-    /* don't commence blocking recovery in interrupt callback */
-    if(atomic_load_explicit(&m6_rx_state,
-                            memory_order_acquire) != M6_RX_FAILED)
-    {
-      atomic_store_explicit(&m6_rx_state,
-                            M6_RX_FAULT_PENDING,
-                            memory_order_release);
-    }
 }
 
 /* USER CODE END Application */
