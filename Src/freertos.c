@@ -57,6 +57,16 @@ typedef enum
   M7_RX_RETRY_WAIT,
   M7_RX_FAILED
 } M7_RxState_t;
+
+typedef struct Dma_Progress
+{
+  uint32_t observed_byte;
+  uint32_t written_byte;
+  uint32_t drop_byte;
+  uint32_t consumed_byte;
+  uint32_t old_pos;
+  uint32_t pending_byte;
+} DmaRxProgress_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -103,19 +113,12 @@ static uint8_t m6_dma_rx_buf[M6_RX_DMA_SIZE];
 static uint8_t m6_rx_ring_storage[M6_RING_BUFF_SIZE];
 static ByteRingBuffer_t m6_rx_rb;
 
-static volatile uint32_t m6_dma_old_pos = 0U;
 static volatile uint32_t m6_start_fail = 0U;
 
-static volatile uint32_t m6_observed_byte = 0U;
-static volatile uint32_t m6_written_byte = 0U;
-static volatile uint32_t m6_drop_byte = 0U;
-static volatile uint32_t m6_consumed_byte = 0U;
+static volatile DmaRxProgress_t m6_dma_progress = {0U};
 
-static volatile uint32_t m6_last_observed_byte = 0U;
-static volatile uint32_t m6_last_written_byte = 0U;
-static volatile uint32_t m6_last_drop_byte = 0U;
-static volatile uint32_t m6_last_consumed_byte = 0U;
-static volatile uint32_t m6_last_pending_byte = 0U;
+static volatile DmaRxProgress_t m6_last_dma_progress = {0U};
+
 static volatile uint32_t m6_stats_error_count = 0U;
 
 static volatile uint32_t m6_uart_error_count = 0U;
@@ -138,19 +141,12 @@ static uint8_t m7_dma_rx_buf[M7_RX_DMA_SIZE];
 static uint8_t m7_rx_ring_storage[M7_RING_BUFF_SIZE];
 static ByteRingBuffer_t m7_rx_rb;
 
-static volatile uint32_t m7_dma_old_pos = 0U;
 static volatile uint32_t m7_start_fail = 0U;
 
-static volatile uint32_t m7_observed_byte = 0U;
-static volatile uint32_t m7_written_byte = 0U;
-static volatile uint32_t m7_drop_byte = 0U;
-static volatile uint32_t m7_consumed_byte = 0U;
+static volatile DmaRxProgress_t m7_dma_progress = {0U};
 
-static volatile uint32_t m7_last_observed_byte = 0U;
-static volatile uint32_t m7_last_written_byte = 0U;
-static volatile uint32_t m7_last_drop_byte = 0U;
-static volatile uint32_t m7_last_consumed_byte = 0U;
-static volatile uint32_t m7_last_pending_byte = 0U;
+static volatile DmaRxProgress_t m7_last_dma_progress = {0U};
+
 static volatile uint32_t m7_stats_error_count = 0U;
 
 static volatile uint32_t m7_uart_error_count = 0U;
@@ -211,16 +207,20 @@ static void M6_GetRxStats(void)
 {
   taskENTER_CRITICAL();
 
-  m6_last_consumed_byte = m6_consumed_byte;
-  m6_last_drop_byte = m6_drop_byte;
-  m6_last_observed_byte = m6_observed_byte;
-  m6_last_written_byte = m6_written_byte;
-  m6_last_pending_byte = ByteRingBuffer_Pending(&m6_rx_rb);
+  m6_last_dma_progress.consumed_byte = m6_dma_progress.consumed_byte;
+  m6_last_dma_progress.drop_byte = m6_dma_progress.drop_byte;
+  m6_last_dma_progress.observed_byte = m6_dma_progress.observed_byte;
+  m6_last_dma_progress.written_byte = m6_dma_progress.written_byte;
+  m6_last_dma_progress.pending_byte = ByteRingBuffer_Pending(&m6_rx_rb);
 
   taskEXIT_CRITICAL();
 
-  if ((m6_last_observed_byte != (m6_last_drop_byte + m6_last_written_byte)) ||
-      (m6_last_written_byte != (m6_last_consumed_byte + m6_last_pending_byte)))
+  if ((m6_last_dma_progress.observed_byte
+   != (m6_last_dma_progress.drop_byte
+       + m6_last_dma_progress.written_byte)) ||
+      (m6_last_dma_progress.written_byte
+   != (m6_last_dma_progress.consumed_byte
+       + m6_last_dma_progress.pending_byte)))
   {
     m6_stats_error_count++;
   }
@@ -230,16 +230,20 @@ static void M7_GetRxStats(void)
 {
   taskENTER_CRITICAL();
 
-  m7_last_consumed_byte = m7_consumed_byte;
-  m7_last_drop_byte = m7_drop_byte;
-  m7_last_observed_byte = m7_observed_byte;
-  m7_last_written_byte = m7_written_byte;
-  m7_last_pending_byte = ByteRingBuffer_Pending(&m7_rx_rb);
+  m7_last_dma_progress.consumed_byte = m7_dma_progress.consumed_byte;
+  m7_last_dma_progress.drop_byte = m7_dma_progress.drop_byte;
+  m7_last_dma_progress.observed_byte = m7_dma_progress.observed_byte;
+  m7_last_dma_progress.written_byte = m7_dma_progress.written_byte;
+  m7_last_dma_progress.pending_byte = ByteRingBuffer_Pending(&m7_rx_rb);
 
   taskEXIT_CRITICAL();
 
-  if ((m7_last_observed_byte != (m7_last_drop_byte + m7_last_written_byte)) ||
-      (m7_last_written_byte != (m7_last_consumed_byte + m7_last_pending_byte)))
+  if ((m7_last_dma_progress.observed_byte
+   != (m7_last_dma_progress.drop_byte
+       + m7_last_dma_progress.written_byte)) ||
+      (m7_last_dma_progress.written_byte
+   != (m7_last_dma_progress.consumed_byte
+       + m7_last_dma_progress.pending_byte)))
   {
     m7_stats_error_count++;
   }
@@ -351,7 +355,7 @@ static HAL_StatusTypeDef M6_UART2_RecoverRx(void)
   }
 
   /* Preserve unread bytes in software ring buffer; reset DMA cursor only. */
-  m6_dma_old_pos = 0U;
+  m6_dma_progress.old_pos = 0U;
 
   return M6_UART2_RxStart();
 }
@@ -455,6 +459,47 @@ static void M7_EchoConsume(const uint8_t *data, uint32_t count)
             }
         }
     }
+}
+
+static void UartDmaRx_Copy(const uint8_t *dma_buf,
+                           uint32_t dma_size,
+                           uint32_t pos,
+                           volatile DmaRxProgress_t *progress,
+                           ByteRingBuffer_t *ring)
+{
+  if (pos > progress->old_pos)
+  {
+    uint32_t len = pos - progress->old_pos;
+    uint32_t written = ByteRingBuffer_Write(ring,
+                                            &dma_buf[progress->old_pos],
+                                            len);
+    progress->drop_byte += (len - written);
+    progress->written_byte += written;
+    progress->observed_byte += len;
+    progress->old_pos = pos;
+  }
+  else if (pos < progress->old_pos)
+  {
+    uint32_t tail_len = dma_size - progress->old_pos;
+    uint32_t written = ByteRingBuffer_Write(ring,
+                                            &dma_buf[progress->old_pos],
+                                            tail_len);
+    progress->drop_byte += (tail_len - written);
+    progress->written_byte += written;
+    progress->observed_byte += tail_len;
+
+    if (pos > 0U)
+    {
+      written = ByteRingBuffer_Write(ring,
+                                     dma_buf,
+                                     pos);
+      progress->drop_byte += (pos - written);
+      progress->written_byte += written;
+      progress->observed_byte += pos;
+    }
+
+    progress->old_pos = pos;
+  }
 }
 /* USER CODE END FunctionPrototypes */
 
@@ -677,7 +722,7 @@ void StartUARTTask(void *argument)
       }
 
       m6_round_rx_bytes += count;
-      m6_consumed_byte += count;
+      m6_dma_progress.consumed_byte += count;
     }
 
     if (m6_round_rx_bytes > 0U)
@@ -697,11 +742,13 @@ void StartUARTTask(void *argument)
       }
 
 #if M7_RX_HEX_DUMP
-      M7_LogRxHex(m7_rx_chunk, count, m7_consumed_byte);
+      M7_LogRxHex(m7_rx_chunk,
+                  count,
+                  m7_dma_progress.consumed_byte);
 #endif
 
       m7_round_rx_bytes += count;
-      m7_consumed_byte += count;
+      m7_dma_progress.consumed_byte += count;
 
       /* reply when receiving 8B data */
       M7_EchoConsume(m7_rx_chunk, count);
@@ -744,17 +791,17 @@ void StartUARTTask(void *argument)
 
       LOG_INFO("R6X",
                "Obs=%lu Con=%lu Drop=%lu State=%lu Err=%lu",
-               (unsigned long)m6_last_observed_byte,
-               (unsigned long)m6_last_consumed_byte,
-               (unsigned long)m6_last_drop_byte,
+               (unsigned long)m6_last_dma_progress.observed_byte,
+               (unsigned long)m6_last_dma_progress.consumed_byte,
+               (unsigned long)m6_last_dma_progress.drop_byte,
                (unsigned long)atomic_load_explicit(&m6_rx_state, memory_order_acquire),
                (unsigned long)m6_uart_error_count);
 
       LOG_INFO("R7X",
                "Obs=%lu Con=%lu Drop=%lu State=%lu Err=%lu",
-               (unsigned long)m7_last_observed_byte,
-               (unsigned long)m7_last_consumed_byte,
-               (unsigned long)m7_last_drop_byte,
+               (unsigned long)m7_last_dma_progress.observed_byte,
+               (unsigned long)m7_last_dma_progress.consumed_byte,
+               (unsigned long)m7_last_dma_progress.drop_byte,
                (unsigned long)atomic_load_explicit(&m7_rx_state, memory_order_acquire),
                (unsigned long)m7_uart_error_count);
 
@@ -935,37 +982,11 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
       uint32_t remaining = __HAL_DMA_GET_COUNTER(huart->hdmarx);
       uint32_t pos = (M6_RX_DMA_SIZE - remaining) % M6_RX_DMA_SIZE;
 
-      if (pos > m6_dma_old_pos)
-      {
-        uint32_t len = pos - m6_dma_old_pos;
-        uint32_t written = ByteRingBuffer_Write(&m6_rx_rb,
-                                                &m6_dma_rx_buf[m6_dma_old_pos],
-                                                len);
-        m6_drop_byte += (len - written);
-        m6_written_byte += written;
-        m6_observed_byte += len;
-        m6_dma_old_pos = pos;
-      }
-      else if (pos < m6_dma_old_pos)
-      {
-        uint32_t tail_len = M6_RX_DMA_SIZE - m6_dma_old_pos;
-        uint32_t written = ByteRingBuffer_Write(&m6_rx_rb,
-                                                &m6_dma_rx_buf[m6_dma_old_pos],
-                                                tail_len);
-        m6_drop_byte += (tail_len - written);
-        m6_written_byte += written;
-        m6_observed_byte += tail_len;
-
-        if (pos > 0U)
-        {
-          written = ByteRingBuffer_Write(&m6_rx_rb, m6_dma_rx_buf, pos);
-          m6_drop_byte += (pos - written);
-          m6_written_byte += written;
-          m6_observed_byte += pos;
-        }
-
-        m6_dma_old_pos = pos;
-      }
+      UartDmaRx_Copy(m6_dma_rx_buf,
+                     M6_RX_DMA_SIZE,
+                     pos,
+                     &m6_dma_progress,
+                     &m6_rx_rb);
     }
   }
 
@@ -976,37 +997,11 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
       uint32_t remaining = __HAL_DMA_GET_COUNTER(huart->hdmarx);
       uint32_t pos = (M7_RX_DMA_SIZE - remaining) % M7_RX_DMA_SIZE;
 
-      if (pos > m7_dma_old_pos)
-      {
-        uint32_t len = pos - m7_dma_old_pos;
-        uint32_t written = ByteRingBuffer_Write(&m7_rx_rb,
-                                                &m7_dma_rx_buf[m7_dma_old_pos],
-                                                len);
-        m7_drop_byte += (len - written);
-        m7_written_byte += written;
-        m7_observed_byte += len;
-        m7_dma_old_pos = pos;
-      }
-      else if (pos < m7_dma_old_pos)
-      {
-        uint32_t tail_len = M7_RX_DMA_SIZE - m7_dma_old_pos;
-        uint32_t written = ByteRingBuffer_Write(&m7_rx_rb,
-                                                &m7_dma_rx_buf[m7_dma_old_pos],
-                                                tail_len);
-        m7_drop_byte += (tail_len - written);
-        m7_written_byte += written;
-        m7_observed_byte += tail_len;
-
-        if (pos > 0U)
-        {
-          written = ByteRingBuffer_Write(&m7_rx_rb, m7_dma_rx_buf, pos);
-          m7_drop_byte += (pos - written);
-          m7_written_byte += written;
-          m7_observed_byte += pos;
-        }
-
-        m7_dma_old_pos = pos;
-      }
+      UartDmaRx_Copy(m7_dma_rx_buf,
+                     M7_RX_DMA_SIZE,
+                     pos,
+                     &m7_dma_progress,
+                     &m7_rx_rb);
     }
   }
 }

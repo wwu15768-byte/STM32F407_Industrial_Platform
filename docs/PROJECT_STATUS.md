@@ -3,15 +3,15 @@
 > 唯一回答：项目现在在哪？
 > 更新时机：项目状态发生明显变化时。
 
-更新时间：2026-12-03
+更新时间：2026-12-04
 
 ## Current Milestone
 
-M7：RS485 半双工通信。M7-P0 已完成清理与字节环模块化（`88c3712`）。USART3 + MAX3485 最小半双工收发已板测，当前推进共用 DMA RX 搬运与回归。
+M7：RS485 半双工通信。M7-P0 已完成清理与字节环模块化（`88c3712`）。USART3 + MAX3485 最小半双工收发已板测，USART2/USART3 共用 DMA RX 搬运已通过板级功能回归与最终配置复测，并在 `feature/m7-baseline` 归档。
 
 ## Current Goal
 
-在已测 RS485 基线上整理 USART2/USART3 的重复搬运代码并保留各自的缓冲、游标和错误统计。USART2 负责调试与原有 DMA RX，USART3 负责 RS485，PA1/ADC1 + TIM2 TRGO + DMA2 维持 50 Hz 采集。
+实现并验证 USART3 DMA 接收错误后的重启。USART2 负责调试与原有 DMA RX，USART3 负责 RS485，PA1/ADC1 + TIM2 TRGO + DMA2 维持 50 Hz 采集。
 
 ## Completed
 
@@ -305,15 +305,14 @@ M7：RS485 半双工通信。M7-P0 已完成清理与字节环模块化（`88c37
 
 - 2026-12-03 完成 M7 最小半双工收发基线（`9573e4d`）。USART3 使用 PD8/PD9、115200/8N1、DMA1 Stream1 Channel 4 Circular；PD15 控制 MAX3485 方向。使用独立 256 B DMA 缓冲及 1024 B 软件字节环，UARTTask 累计 8 B 原样回包。
 - 短包 4 × 8 B、2 × 257 B（累计 514 B）接收逐字节吻合；两轮 8 B 请求与一轮 3 B + 5 B 请求均成功原样回包，最终 `R7X Obs=24 Con=24 Drop=0 State=0 Err=0`，`R7TX OK=3 Fail=0`。详见 `TEST-20261201-01`、`TEST-20261203-01`。
+- 2026-12-04 抽取 `UartDmaRx_Copy()`，两路共用区间搬运、回绕和计数逻辑，各自保留 DMA 缓冲、软件字节环、游标和错误状态。宿主语法检查与板级功能回归通过，详见 `TEST-20261204-01`。
 
 ## In Progress
 
-- 抽取 USART2/USART3 共用 DMA RX 搬运，并回归两路独立缓冲、计数和数据顺序。
 - USART3 接收错误已计数，后续补齐 DMA 接收重启，单独验证失败与恢复。
 
 ## Blocked
 
-- 板级基线已实测。清理工作区的 ARM GCC 进程启动报 Windows DLL 重定位错误，变更 C 文件已完成宿主 GCC 语法检查，目标板重建与复测待补。
 - M6 真实 NE、真实 DMA 错误与异步 Abort、最坏响应时延、UART TX DMA 保留为未覆盖项。
 
 ## Known Bugs
@@ -323,18 +322,19 @@ M7：RS485 半双工通信。M7-P0 已完成清理与字节环模块化（`88c37
 
 ## Current Branch
 
-- `feature/m7-baseline` 基线 `e9e2e4b`，本轮功能提交 `9573e4d`。
+- `feature/m7-baseline` 已归档共用搬运及本轮验收记录。此前的最小半双工功能提交为 `9573e4d`，板测归档提交为 `4a8c09d`。
 - `main` 对照基线 `08d5b64`（PR #7 Merge）。
 
 ## Last Verified Function
 
-- 短包 4 × 8 B、2 × 257 B（累计 514 B）接收逐字节吻合；两轮 8 B 请求与一轮 3 B + 5 B 请求均成功原样回包，最终 `R7X Obs=24 Con=24 Drop=0 State=0 Err=0`，`R7TX OK=3 Fail=0`。回包模式 UARTTask 最小剩余栈 280 B，Heap/MinHeap 12368 B，ADC `Late=0 Err=0`。
+- 共用搬运板级功能回归（`TEST-20261204-01`）通过。USART2 短包 `Obs=Con=8` 和 `16`，USART3 短包 `Obs=Con=16`，两轮 257 B 回绕逐字节匹配且累计 `Obs=Con=514`。
+- USB-RS485 PC 端确认三帧 8 B 原样回包。拆分首段 3 B 到达时板端 `Obs=Con=19`，PC 保持 16 B。补齐后 PC 累计 24 B，板端 `R7X Obs=24 Con=24 Drop=0 State=0 Err=0`、`R7TX OK=3 Fail=0`。ADC `Late=0 Err=0`，Heap/MinHeap `12368 B`。
+- 最终配置 `M7_RX_HEX_DUMP=0U` 下，本地 Debug 构建、烧录及 USART2 短包、USART3 整包与拆分回包复测经用户确认通过。
 
 - M7-P0 清理与字节环模块化回归（`88c3712`，`TEST-20261126-01`）：Clean Build 45/45 PASS（RAM `23000 B` / FLASH `42448 B`）；每 5 秒 4 行日志摘要稳定；`Heart=384 B`、`UART=328 B`、`Acq=816 B`、`Heap=MinHeap=12368 B`；ADC 电位器 `0～2060 mV` (`Late=0 Err=0`)；USART2 短包 `16 B` / `8 B` 经 `ByteRingBuffer` 消费且 `Obs==Con`、`Drop=0 Err=0`；NRST ×3 全部恢复。
 - M6-P3/P4 历史验收仍有效：257 B 跨界、10/50 KiB 内容校验、2048 B 软件环溢出恢复（`TEST-20261112-01`～`03`），以及 T08-A/B、T09 ORE、T10-A NE 软件模拟、FE 恢复与 771 B PRBS32 回归（`TEST-20261121-01`～`05`）。
 
 ## Next Step
 
-1. 核对清理后的目标构建，抽取共用 DMA RX 搬运。
-2. 回归 USART2 接收、USART3 短包和跨界接收，并复测整包与拆分输入回包。
-3. 补齐 USART3 接收故障恢复，再验证 EN 精确时序和压力条件。
+1. 补齐 USART3 接收故障恢复。
+2. 验证 EN 精确时序和压力条件。
