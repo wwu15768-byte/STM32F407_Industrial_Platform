@@ -3,26 +3,15 @@
 > 唯一回答：项目现在在哪？
 > 更新时机：项目状态发生明显变化时。
 
-更新时间：2026-11-26
+更新时间：2026-12-03
 
 ## Current Milestone
 
-M7：RS485 半双工通信（启动准备阶段）。M6 已通过 PR #7（`08d5b64`，含代码 `8bc0a8e` 与文档 `e1461b6`）合入 `main`；已在 `feature/m7-baseline` 上完成 **M7-P0 运行时清理与可复用 `byte_ring_buffer` 模块化**（`88c3712`），并通过 Clean Build 及板级 ADC/短包 RX/NRST ×3 回归。真实 NE 硬件注入、真实 DMA 故障专项与 UART TX DMA 保留为 M6 未覆盖声明。
+M7：RS485 半双工通信。M7-P0 已完成清理与字节环模块化（`88c3712`）。USART3 + MAX3485 最小半双工收发已板测，当前推进共用 DMA RX 搬运与回归。
 
 ## Current Goal
 
-在干净、低噪声、已模块化的 M7-P0 运行基线之上，先完成 RS485 硬件资源核对（收发器型号、UART 外设、DE/RE 控制引脚、3.3 V 电平与共地接线），再建立最小半双工收发与方向切换时序基线。当前 USART2 接收与 M5 采集链路已保持常驻运行：
-
-```text
-USART2 RX / PD6 / 115200 8N1
-  -> DMA1 Stream5 Channel4 / Circular / 256 B
-  -> HT / TC / IDLE 回调按 DMA 位置差分搬运
-  -> ByteRingBuffer_t (Inc/byte_ring_buffer.h, 1024 B 静态数组 / 有效 1023 B)
-  -> UARTTask 消费、非阻塞异常恢复与 5 s 摘要日志
-
-PA1 / ADC1_IN1 -> TIM2 TRGO (50 Hz) -> DMA2 Stream0 Circular (20x uint16_t)
-  -> Half / Full Thread Flags -> AcquisitionTask (10 点均值电压)
-```
+在已测 RS485 基线上整理 USART2/USART3 的重复搬运代码并保留各自的缓冲、游标和错误统计。USART2 负责调试与原有 DMA RX，USART3 负责 RS485，PA1/ADC1 + TIM2 TRGO + DMA2 维持 50 Hz 采集。
 
 ## Completed
 
@@ -314,36 +303,38 @@ PA1 / ADC1_IN1 -> TIM2 TRGO (50 Hz) -> DMA2 Stream0 Circular (20x uint16_t)
   - Debug Clean Build（45/45，0 warning / 0 error）通过：RAM `23000 B (17.55%)`、CCMRAM `0 B`、FLASH `42448 B (4.05%)`。
   - 板级回归通过（`TEST-20261126-01`）：`HeartFree=384 B`、`UARTFree=328 B`（首次格式化后稳定）、`AcqFree=816 B`、`Heap=MinHeap=12368 B`；PA1 电位器 `0～2060 mV` 且 `Late=0 Err=0`；USART2 短包 `16 B` / `8 B` 接收正常且 `Drop=0 Err=0`；NRST ×3 全部恢复。
 
+- 2026-12-03 完成 M7 最小半双工收发基线（`9573e4d`）。USART3 使用 PD8/PD9、115200/8N1、DMA1 Stream1 Channel 4 Circular；PD15 控制 MAX3485 方向。使用独立 256 B DMA 缓冲及 1024 B 软件字节环，UARTTask 累计 8 B 原样回包。
+- 短包 4 × 8 B、2 × 257 B（累计 514 B）接收逐字节吻合；两轮 8 B 请求与一轮 3 B + 5 B 请求均成功原样回包，最终 `R7X Obs=24 Con=24 Drop=0 State=0 Err=0`，`R7TX OK=3 Fail=0`。详见 `TEST-20261201-01`、`TEST-20261203-01`。
+
 ## In Progress
 
-- 同步 `README.md` 与 `docs/` 至 M6 合并及 M7-P0 清理完成状态，提交文档同步 commit。
-- 准备 M7 RS485 硬件与外设资源确认（收发器型号、选定 UART、DE/RE GPIO、供电与共地条件）。
+- 抽取 USART2/USART3 共用 DMA RX 搬运，并回归两路独立缓冲、计数和数据顺序。
+- USART3 接收错误已计数，后续补齐 DMA 接收重启，单独验证失败与恢复。
 
 ## Blocked
 
-- 没有已确认的软件或工具链阻塞。
-- M7 RS485 编码前需先确认实际 RS485 硬件收发器模块、目标 UART 引脚与 DE/RE 控制引脚（遵循不预设未确认硬件约束）。
-- M6 真实 NE 硬件注入、真实 DMA 硬件错误/异步 Abort 竞态、最坏响应时延与 UART TX DMA 继续保留为未覆盖声明。
+- 板级基线已实测。清理工作区的 ARM GCC 进程启动报 Windows DLL 重定位错误，变更 C 文件已完成宿主 GCC 语法检查，目标板重建与复测待补。
+- M6 真实 NE、真实 DMA 错误与异步 Abort、最坏响应时延、UART TX DMA 保留为未覆盖项。
 
 ## Known Bugs
 
-- 当前无未解决的已知代码缺陷。
-- 此前 `TEST-20261121-05` 中 `UReady=DReady=DMAR=DMA_EN=0` 的疑问已通过源码审查确认：该 4 项诊断变量仅在 `M6_UART_RecoverRx()` 执行恢复前赋值，常态 `Err=0` 时保持初始值 `0`，不是 DMA 异常（M7-P0 已移除这组仅用于 P4 调试的变量）。
+- 8 B 测试帧依赖请求长度正确。出现丢字节后需要重新对齐；USART3 DMA RX 重启待实现。
+- M7 CubeMX 生成的行尾差异已清理（`ERR-20261203-01`）。
 
 ## Current Branch
 
-- 当前分支：`feature/m7-baseline`（从 `main` `08d5b64` 切出）。
-- 本地最新代码提交：`88c3712`（`refactor: modularize byte ring buffer and simplify runtime logging`）。
-- 清理前安全标签：`m7-pre-cleanup-20261121`（指向 `08d5b64`）。
-- `main` / `origin/main`：`08d5b64`（PR #7 Merge）；`feature/m7-baseline` 待文档提交完成后统一推送远端。
+- `feature/m7-baseline` 基线 `e9e2e4b`，本轮功能提交 `9573e4d`。
+- `main` 对照基线 `08d5b64`（PR #7 Merge）。
 
 ## Last Verified Function
+
+- 短包 4 × 8 B、2 × 257 B（累计 514 B）接收逐字节吻合；两轮 8 B 请求与一轮 3 B + 5 B 请求均成功原样回包，最终 `R7X Obs=24 Con=24 Drop=0 State=0 Err=0`，`R7TX OK=3 Fail=0`。回包模式 UARTTask 最小剩余栈 280 B，Heap/MinHeap 12368 B，ADC `Late=0 Err=0`。
 
 - M7-P0 清理与字节环模块化回归（`88c3712`，`TEST-20261126-01`）：Clean Build 45/45 PASS（RAM `23000 B` / FLASH `42448 B`）；每 5 秒 4 行日志摘要稳定；`Heart=384 B`、`UART=328 B`、`Acq=816 B`、`Heap=MinHeap=12368 B`；ADC 电位器 `0～2060 mV` (`Late=0 Err=0`)；USART2 短包 `16 B` / `8 B` 经 `ByteRingBuffer` 消费且 `Obs==Con`、`Drop=0 Err=0`；NRST ×3 全部恢复。
 - M6-P3/P4 历史验收仍有效：257 B 跨界、10/50 KiB 内容校验、2048 B 软件环溢出恢复（`TEST-20261112-01`～`03`），以及 T08-A/B、T09 ORE、T10-A NE 软件模拟、FE 恢复与 771 B PRBS32 回归（`TEST-20261121-01`～`05`）。
 
 ## Next Step
 
-1. 推送 M7-P0 代码与文档同步提交至 `origin/feature/m7-baseline`。
-2. 正式开始 M7-P1：核对 RS485 收发器硬件、串口外设（避开 USART2 调试日志口）、DE/RE 引脚和 3.3 V 电平接线，不提前假设引脚。
-3. 规划并实现最小 RS485 半双工发送/接收切换实验（复用 `byte_ring_buffer`），验证方向切换时序与双向通信。
+1. 核对清理后的目标构建，抽取共用 DMA RX 搬运。
+2. 回归 USART2 接收、USART3 短包和跨界接收，并复测整包与拆分输入回包。
+3. 补齐 USART3 接收故障恢复，再验证 EN 精确时序和压力条件。

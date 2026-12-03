@@ -2,7 +2,7 @@
 
 本项目以 STM32F407VGT6 为核心，逐步实现一个基于 FreeRTOS 的工业实时数据采集与多总线通信平台，并补充 MCU 工程中常见的数据采集、CAN、Bootloader、故障诊断和系统可靠性能力。同时将项目作为嵌入式软件工程实践载体，训练驱动开发、RTOS、通信、测试、调试、Git 和工程文档能力。本仓库采用 STM32 HAL、CMake、Ninja 和 Arm GNU Toolchain (arm-none-eabi)，逐步建立可复现、可验证、便于维护的固件工程。
 
-当前已完成 **M0～M6** 并通过 PR #7（`08d5b64`）合入 `main`，在 `feature/m7-baseline` 上完成了 **M7-P0 运行时清理与可复用字节环模块化**（`88c3712`），准备正式进入 **M7：RS485 半双工通信**。当前固件已具备可重复构建、烧录与真实板级运行能力，并持续运行 FreeRTOS 三任务基线、线程安全同步 UART Logger、50 Hz ADC1+TIM2+DMA2 双半区采集，以及 USART2 Circular DMA + 独立字节环 + 非阻塞错误恢复链路。真实 NE 硬件注入、真实 DMA 硬件故障专项、UART TX DMA、RS485、Modbus、CAN、Bootloader 与 Watchdog 尚未实现或暂缓。
+当前已完成 **M0～M6** 并通过 PR #7（`08d5b64`）合入 `main`。在 `feature/m7-baseline` 上，USART3 + MAX3485 已通过 M7 最小半双工收发、DMA 回绕和拆分回包验证。USART2 继续提供调试日志与 Circular DMA RX，ADC1 + TIM2 TRGO + DMA2 持续执行 50 Hz 采集。
 
 ## 硬件与软件约束
 
@@ -85,7 +85,7 @@ CubeMX 工程输入、HAL/CMSIS、FreeRTOS、启动文件、链接脚本、`.ioc
 - [x] M4：完成 Queue、Thread Flags、Binary Semaphore、Mutex、TIM7 ISR 通知与 Task↔Task SPSC Ring Buffer 验证（PR #5 `e793039`）。
 - [x] M5：建立并验证 ADC1 + TIM2 TRGO (50 Hz) + DMA2 Circular 实时数据采集子系统（PR #6 `30b0072`）。
 - [x] M6：建立并验证 USART2 RX Circular DMA + 字节 Ring Buffer + 非阻塞 UART 错误恢复基线（PR #7 `08d5b64`；真实 NE 硬件注入、真实 DMA 故障专项与 UART TX DMA 暂缓/未覆盖）。
-- [ ] **M7（当前）**：实现 RS485 半双工通信（已完成 M7-P0 运行时清理与 `byte_ring_buffer` 模块化）。
+- [ ] **M7（当前）**：RS485 最小收发已验证，推进共用 DMA RX 搬运、接收恢复与回归。
 - [ ] M8：实现基础 Modbus RTU 通信。
 - [ ] M9：建立统一数据模型。
 - [ ] M10：建立 bxCAN 基础通信与实时收发模型。
@@ -97,28 +97,30 @@ CubeMX 工程输入、HAL/CMSIS、FreeRTOS、启动文件、链接脚本、`.ioc
 
 ## 当前构建状态
 
-当前 M7-P0 清理基线（`88c3712`）已通过 CMake + Ninja + GNU Arm GCC Clean Build（45/45，0 warning / 0 error），并成功生成 ELF/HEX/BIN 固件。
+历史 M7-P0 清理基线（`88c3712`）已通过 CMake + Ninja + GNU Arm GCC Clean Build（45/45，0 warning / 0 error），并成功生成 ELF/HEX/BIN 固件。
 
-最近一次 Debug Clean Build 资源占用：
+M7-P0 Debug Clean Build 资源占用：
 
 - RAM：23000 B / 128 KB，17.55%
 - CCMRAM：0 B / 64 KB，0.00%
 - FLASH：42448 B / 1 MB，4.05%（`text=42344 B`、`data=96 B`、`bss=22904 B`）
 
-当前真实板级运行基线（3 个应用任务 + 2 个独立基础模块 `debug_log`、`byte_ring_buffer`）：
+M7 板级运行（3 个应用任务 + `debug_log` 和 `byte_ring_buffer`）：
 
 - `HeartBeatTask`：`osPriorityNormal`，512 B Stack，`osDelay(500U)`，历史最小剩余 Stack：`384 B`。
-- `UARTTask`：`osPriorityNormal`，1024 B Stack，`osDelay(10U)`，首次格式化日志后历史最小剩余 Stack 稳定为 `328 B`；负责消费 USART2 字节环、执行非阻塞 RX 异常恢复状态机，并每 5 秒输出 4 行系统/ADC/RX 摘要（收到数据时另打印 `[RX] recv=... B`，发生错误或恢复状态切换时事件触发 `[M6ERR]`）。
+- `UARTTask`：`osPriorityNormal`，1024 B Stack，`osDelay(10U)`。消费两路字节环，执行 USART2 接收异常恢复，并为 USART3 处理固定 8 B 测试回包。回包测试历史最小剩余栈 280 B。
 - `AcquisitionTask`：`osPriorityAboveNormal`，1024 B Stack，`osThreadFlagsWait`，历史最小剩余 Stack：`816 B`；处理 ADC1_IN1 (PA1) + TIM2 TRGO (50 Hz) + DMA2 Stream0 Circular (20×`uint16_t`) 半/全缓冲通知并计算 10 点平均电压。
 - FreeRTOS Current Free Heap：`12368 B`；Minimum Ever Free Heap：`12368 B`。
 - M7-P0 回归验证：PA1 电位器电压变化（`0～2060 mV`，`Late=0 Err=0`）、USART2 短包接收（`16 B` / `8 B`，`Drop=0 Err=0`）、NRST ×3 恢复均通过（详见 [`TEST_RECORD.md`](docs/TEST_RECORD.md) 的 `TEST-20261126-01`）。
+
+- M7 实测：4 × 8 B 和 2 × 257 B 接收内容正确，两轮 8 B 请求与一轮 3 B + 5 B 请求均原样回包。见 [TEST_RECORD.md](docs/TEST_RECORD.md) 的 `TEST-20261201-01`、`TEST-20261203-01`。
 
 关键里程碑 checkpoint：
 
 - M6 合并基线（`main`）：`08d5b64`（`Merge pull request #7 from wwu15768-byte/feature/m6-baseline`，含代码 `8bc0a8e` 与文档 `e1461b6`）。
 - M7-P0 清理基线（`feature/m7-baseline`）：`88c3712`（`refactor: modularize byte ring buffer and simplify runtime logging`，清理前保护标签 `m7-pre-cleanup-20261121`）。
 
-当前未实现或暂缓的能力包括：真实 NE 硬件注入、真实 DMA 硬件故障/异步 Abort 专项、UART TX DMA、RS485、Modbus、CAN、Bootloader、Watchdog 与 HardFault Diagnostic；这些能力按 [`ROADMAP.md`](docs/ROADMAP.md) 的依赖顺序逐阶段实现。
+当前未实现或暂缓的能力包括：真实 NE 硬件注入、真实 DMA 硬件故障/异步 Abort 专项、UART TX DMA、USART3 接收重启、Modbus、CAN、Bootloader、Watchdog 与 HardFault Diagnostic；这些能力按 [`ROADMAP.md`](docs/ROADMAP.md) 的依赖顺序逐阶段实现。
 
 ## 文档
 

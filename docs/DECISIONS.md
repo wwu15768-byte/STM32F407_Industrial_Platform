@@ -304,3 +304,11 @@
 - 原因：避免 CubeMX 管理的 `Src/freertos.c` 持续膨胀，提前为 M7 RS485 提供可复用的多实例字节环，并恢复串口日志的工程可读性与 M5/M6 状态可见性；同时暂不顺手大拆整套 M6 HAL 回调与 M5 ADC，严格控制改动边界。
 - 验证：Debug Clean Build 45/45（RAM `23000 B` / FLASH `42448 B`）0 warning / 0 error；板级验证 PA1 电位器（`0～2060 mV`，`Late=0 Err=0`）、USART2 短包接收（`16 B` / `8 B`，`Drop=0 Err=0`）与 NRST ×3 全部通过（见 `TEST-20261126-01`）。
 - 影响/边界：调用方必须保证传给 `ByteRingBuffer_Init()` 的存储区具有静态/全局生命周期，并在启动对应 DMA/ISR 前完成初始化；本轮未重跑 257 B 跨界长流或 Power-cycle ×3，后续 M7/M8 联调按需补充。
+
+## DEC-20261203-01：USART3 承载 RS485，UARTTask 完成最小回包
+
+- 日期：2026-12-03。
+- 决策：保留 USART2 作为调试通道，USART3 采用 PD8/PD9 AF7、115200/8N1，PD15 拉高发送、拉低接收，并在 GPIO 初始化时置低。USART3 RX 使用 DMA1 Stream1 Channel 4 Circular 256 B，软件字节环独立分配。
+- 原因：引脚和 DMA Stream 避开了现有采集及调试通道。单个 UARTTask 可先验证两路消费与半双工换向。
+- 实现：累计 8 B，拉高 EN 后让驱动稳定，使用带 20 ms 超时的 HAL 阻塞发送。HAL 成功路径等待 USART TC 后返回，调用方随后将 EN 拉低，错误返回也释放总线。
+- 影响：8 B 回包用于请求/应答联调。USART3 错误分类已接入回调，任务中的接收重启尚待实现。后续先抽取共用 DMA 接收搬运，再独立验证异常恢复，见 `TEST-20261203-01`。

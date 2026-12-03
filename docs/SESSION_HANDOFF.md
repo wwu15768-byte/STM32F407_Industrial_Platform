@@ -1,10 +1,10 @@
 > 当前会话快照；会话切换前整体更新。
-> 更新时间：2026-11-26，M6 已通过 PR #7（`08d5b64`）合入 `main`；`feature/m7-baseline` 已完成 M7-P0 运行时清理、`byte_ring_buffer` 模块化与板级回归（`88c3712`），`README.md` 与 `docs/` 同步完成。
+> 更新时间：2026-12-03，USART3 + MAX3485 最小半双工收发与拆分回包板测通过，功能提交 `9573e4d`。
 > 下文 M0～M4 段落保留对应阶段的历史实验条件。当前固件以本文首尾状态为准。
 
 ## 当前 Milestone
 
-M7：RS485 半双工通信（已完成 M7-P0 清理与字节环模块化，准备进入 M7-P1 硬件资源确认与半双工驱动设计）。M6 基础 RX Circular DMA、独立字节环与已测 UART 错误恢复控制路径已合入 `main`；真实 NE 硬件注入、真实 DMA 硬件故障专项与 UART TX DMA 保留为明确未覆盖范围。
+M7：RS485 半双工通信。已完成独立 USART3 Circular DMA RX 和固定 8 B 半双工回包，下一步抽取共用搬运并回归。
 
 ## 当前 Branch 与 Git 基线
 
@@ -12,6 +12,13 @@ M7：RS485 半双工通信（已完成 M7-P0 清理与字节环模块化，准�
 - 当前工作分支：`feature/m7-baseline`（从 `08d5b64` 切出）。
 - 清理前安全标签：`m7-pre-cleanup-20261121`（指向 `08d5b64`）。
 - M7-P0 代码提交：`88c3712`（`refactor: modularize byte ring buffer and simplify runtime logging`）。
+
+## 2026-12-03 M7 板测
+
+- 短包 4 × 8 B、2 × 257 B（累计 514 B）接收逐字节吻合；两轮 8 B 请求与一轮 3 B + 5 B 请求均成功原样回包，最终 `R7X Obs=24 Con=24 Drop=0 State=0 Err=0`，`R7TX OK=3 Fail=0`。
+- PD8/PD9 AF7，PD15 EN。USART3 RX 使用 DMA1 Stream1 Channel 4，256 B Circular DMA、1024 B 字节环存储。UARTTask 周期读环，USART2 输出调试日志。
+- `M7_RX_HEX_DUMP=0U`，8 B 回包路径开启。发送成功确认 USART TC 后释放总线，失败路径也拉低 EN。测试 257 B 接收应使用接收诊断配置，避免固定 8 B 回包与 PC 连续发送争用。
+- 本轮 UARTTask 历史最小剩余栈 280 B，Heap/MinHeap 12368 B。ADC `Late=0 Err=0`。板级证据见 `TEST-20261201-01` 与 `TEST-20261203-01`。
 
 ## 2026-11-26 M7-P0 运行时清理与模块化快照
 
@@ -709,16 +716,18 @@ overflow_count
 
 - M6 未覆盖项继续保留声明：真实 NE 硬件故障注入、真实 DMA TE/DME/FE 及异步 Abort 竞态专项、最坏中断/恢复时延、DMA 整圈覆盖极限、UART TX DMA。
 - M7-P0 回归覆盖短包（16 B / 8 B）、ADC 电压与 NRST ×3，未重复跑 257 B 跨界长流或 Power-cycle ×3。
-- M7 RS485 半双工驱动、M8 Modbus RTU、M9 统一数据模型及后续里程碑尚未开始编码。
+- M7 精确换向时延、持续负载和 1 Mbps 尚未测试。USART3 RX 重启待实现，M8 及后续里程碑待开始。
 
 ## 已确认的重要约束
 
 - STM32F407VGT6，HAL + CMSIS-RTOS2；USART2 PD5/PD6、115200/8N1，DMA1 Stream5 Channel4 Circular (256 B)；TIM6 为 HAL Timebase、SysTick 为 RTOS Tick；PA1/ADC1_IN1 + TIM2 TRGO (50 Hz) + DMA2 Stream0 Circular (20×`uint16_t`)。
 - `ByteRingBuffer_t`（`Inc/byte_ring_buffer.h`）要求调用方传入静态/全局存储数组且 `capacity >= 2`，并在开启对应 DMA/ISR 之前完成 `ByteRingBuffer_Init()`。
-- USART2 当前固定承担调试日志与调试串口接收，M7 RS485 选型时需核对独立 UART 外设、DE/RE 控制引脚、3.3 V 电平与共地接线，不提前假设引脚。
+- USART2 承担调试日志与调试串口接收。USART3 经 3.3 V MAX3485 连接非隔离 USB-RS485，PD15 高发低收。
 - 历史 M4 `ring_buffer.c` / `m4_spsc_test.c` 已归入 `CMakeLists.txt` 的 `M4_ENABLE_SPSC_TEST`（默认 OFF），不参与默认固件构建。
 
 ## 当前最新验证情况
+
+- `9573e4d` 对应本轮清理后的功能提交。宿主 GCC 语法检查通过，板测数据来自清理前的功能版本。
 
 - M7-P0（`88c3712`，`TEST-20261126-01`）：Clean Build 45/45（RAM `23000 B` / FLASH `42448 B`）；5 秒 4 行日志稳定；`Heart=384 B`、`UART=328 B`、`Acq=816 B`、`Heap=MinHeap=12368 B`；ADC 电位器 `0～2060 mV`（`Late=0 Err=0`）；USART2 短包 `16 B` / `8 B`（`Obs==Con`，`Drop=0 Err=0`）；NRST ×3 全部恢复。
 - M6-P3/P4 历史验收保持有效：10/50 KiB 长流校验、2048 B 溢出恢复（`TEST-20261112-01`～`03`），以及 T08-A/B、T09 ORE、T10-A NE 软件模拟、FE 恢复与 771 B PRBS32 回归（`TEST-20261121-01`～`05`）。
@@ -726,4 +735,4 @@ overflow_count
 
 ## 下一步最合理的一个任务
 
-正式启动 **M7-P1：RS485 硬件与外设规划**——先确认手头的 RS485 收发器芯片/模块（如 SP3485 / MAX3485 3.3 V 器件、是否自动换向或手动 DE/RE）、上位机 USB-RS485 适配器、拟选用的独立 UART 外设与 DE/RE 引脚冲突检查，再规划 CubeMX 配置与最小半双工收发切换实验。
+抽取 USART2/USART3 共用 DMA RX 搬运。先按 `TEST-20261201-01` 和 `TEST-20261203-01` 回归，再实现 USART3 接收故障重启。
